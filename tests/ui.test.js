@@ -48,6 +48,91 @@ async function app(t, addressOnly = false) {
 const company = ['桃園市中壢區中央里中山路８８號１７樓', '23492169', '', '華懋科技股份有限公司', '463188000',
   '0810425', '股份有限公司', 'Y', '433212', '管道工程', '433211', '冷凍、通風、空調系統裝修工程', '', '', '', '', 'D1'];
 
+test('stale tab saves only the changed company and keeps newer records from another tab', async t => {
+  const ui = await app(t); ui.reply([company]);
+  const key = 'commercial_tax_visit_status_v1';
+  ui.window.localStorage.setItem(key, JSON.stringify({ schema_version:1,kind:Core.BACKUP_KIND,
+    statuses:{tax_00000001:'已拜訪',tax_23492169:'洽談中'} }));
+  ui.window.updateCompanyStatus('tax_23492169','已拜訪');
+  assert.deepEqual(JSON.parse(ui.window.localStorage.getItem(key)).statuses,
+    {tax_00000001:'已拜訪',tax_23492169:'已拜訪'});
+});
+
+test('returning from page cache and cross-tab updates refresh the stored visit state', async t => {
+  const ui = await app(t), key = 'commercial_tax_visit_status_v1';
+  ui.window.localStorage.setItem(key, JSON.stringify({schema_version:1,kind:Core.BACKUP_KIND,statuses:{tax_23492169:'已拜訪'}}));
+  ui.window.dispatchEvent(new ui.window.PageTransitionEvent('pageshow',{persisted:true}));
+  assert.equal(ui.last().statuses.tax_23492169,'已拜訪');
+  ui.window.localStorage.setItem(key, JSON.stringify({schema_version:1,kind:Core.BACKUP_KIND,statuses:{tax_23492169:'洽談中'}}));
+  ui.window.dispatchEvent(new ui.window.StorageEvent('storage',{key,storageArea:ui.window.localStorage}));
+  assert.equal(ui.last().statuses.tax_23492169,'洽談中');
+});
+
+test('silently discarded writes are not reported saved and pending edits survive the next save', async t => {
+  const ui = await app(t); ui.reply([company]);
+  const proto = Object.getPrototypeOf(ui.window.localStorage), original = proto.setItem;
+  proto.setItem = function() {};
+  ui.window.updateCompanyStatus('tax_23492169','已拜訪');
+  assert.match(ui.get('appNotice').textContent,/無法保存紀錄/);
+  ui.window.dispatchEvent(new ui.window.PageTransitionEvent('pageshow',{persisted:true}));
+  assert.equal(ui.last().statuses.tax_23492169,'已拜訪');
+  proto.setItem = original;
+  const second = [...company]; second[1]='00000001'; ui.reply([second]);
+  ui.window.updateCompanyStatus('tax_00000001','洽談中');
+  const stored = JSON.parse(ui.window.localStorage.getItem('commercial_tax_visit_status_v1'));
+  assert.deepEqual(stored.statuses,{tax_23492169:'已拜訪',tax_00000001:'洽談中'});
+});
+
+test('cleared storage on resume keeps in-memory records available for backup', async t => {
+  const ui = await app(t); ui.reply([company]);
+  ui.window.updateCompanyStatus('tax_23492169','已拜訪');
+  ui.window.localStorage.clear();
+  ui.window.dispatchEvent(new ui.window.PageTransitionEvent('pageshow',{persisted:true}));
+  assert.match(ui.get('appNotice').textContent,/已被清除.*下載備份/);
+  ui.get('btnDoSearch').click();
+  assert.equal(ui.last().statuses.tax_23492169,'已拜訪');
+});
+
+test('explicit validated backup restore can replace unreadable storage and retains current changes', async t => {
+  const ui = await app(t); ui.reply([company]);
+  ui.window.updateCompanyStatus('tax_23492169','已拜訪');
+  ui.window.localStorage.setItem('commercial_tax_visit_status_v1','broken JSON');
+  ui.window.dispatchEvent(new ui.window.PageTransitionEvent('pageshow',{persisted:true}));
+  const backup = {schema_version:1,kind:Core.BACKUP_KIND,dataset_version:'a'.repeat(64),
+    exported_at:'2026-12-21T00:00:00Z',statuses:{tax_00000001:'洽談中'}};
+  Object.defineProperty(ui.get('inputRestore'),'files',{value:[{size:500,text:async()=>JSON.stringify(backup)}]});
+  ui.get('inputRestore').dispatchEvent(new ui.window.Event('change')); await pause(20);
+  assert.deepEqual(JSON.parse(ui.window.localStorage.getItem('commercial_tax_visit_status_v1')).statuses,
+    {tax_23492169:'已拜訪',tax_00000001:'洽談中'});
+});
+
+test('failed corrupt-storage restore can be retried and preserves another tabs newly repaired records', async t => {
+  const ui = await app(t); ui.reply([company]);
+  const key='commercial_tax_visit_status_v1';
+  ui.window.localStorage.setItem(key,'broken');
+  ui.window.updateCompanyStatus('tax_23492169','已拜訪');
+  const backup={schema_version:1,kind:Core.BACKUP_KIND,dataset_version:'a'.repeat(64),
+    exported_at:'2026-12-21T00:00:00Z',statuses:{tax_00000001:'洽談中'}};
+  Object.defineProperty(ui.get('inputRestore'),'files',{get:()=>[{size:500,text:async()=>JSON.stringify(backup)}]});
+  const proto=Object.getPrototypeOf(ui.window.localStorage),original=proto.setItem;
+  proto.setItem=function(){throw new Error('quota');};
+  ui.get('inputRestore').dispatchEvent(new ui.window.Event('change')); await pause(20);
+  assert.equal(ui.window.localStorage.getItem(key),'broken');
+  proto.setItem=original;
+  ui.window.localStorage.setItem(key,JSON.stringify({schema_version:1,kind:Core.BACKUP_KIND,statuses:{tax_00000002:'已拜訪'}}));
+  ui.get('inputRestore').dispatchEvent(new ui.window.Event('change')); await pause(20);
+  assert.deepEqual(JSON.parse(ui.window.localStorage.getItem(key)).statuses,
+    {tax_00000002:'已拜訪',tax_23492169:'已拜訪',tax_00000001:'洽談中'});
+});
+
+test('partial loss on resume keeps all in-memory records available for recovery', async t => {
+  const ui=await app(t); ui.reply([company]);ui.window.updateCompanyStatus('tax_23492169','已拜訪');
+  ui.window.localStorage.setItem('commercial_tax_visit_status_v1',JSON.stringify({schema_version:1,kind:Core.BACKUP_KIND,statuses:{tax_00000001:'洽談中'}}));
+  ui.window.dispatchEvent(new ui.window.PageTransitionEvent('pageshow',{persisted:true}));
+  assert.match(ui.get('appNotice').textContent,/部分拜訪紀錄已被清除/);
+  ui.get('btnDoSearch').click();assert.equal(ui.last().statuses.tax_23492169,'已拜訪');
+});
+
 test('defaults are visible, suggestions use returned companies, and full details remain available', async t => {
   const ui = await app(t);
   assert.equal(ui.last().filters.capital, 'MIN_10M');

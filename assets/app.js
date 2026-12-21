@@ -8,6 +8,7 @@
   let catalog, counties = {}, worker, currentCounty = 'taoyuan', selectedCounty = 'taoyuan', countyRegion = 'ALL';
   let dataScope = 'office', scopeRequestId = 0;
   let filters = initialFilters(), statuses = Object.create(null), storageProblem = false, unreadableStorage = false;
+  let pendingStatuses = Object.create(null);
   let queryId = 0, complete = false, loading = false, failed = false, loadingPage = false, exporting = false, pendingExport = false;
   let rows = [], resultCount = 0, scanned = 0, scanTotal = 0, districtCounts = {}, statusCounts = {}, addressCount = 0;
   let searchTimer, composing = false, selectedId = null, directoryRequestId = 0, directoryOffset = 0, directoryTimer, directoryMode = 'names';
@@ -52,11 +53,24 @@
   }
   function closeMenus() { document.querySelectorAll('details.more-actions[open]').forEach(node => { node.open = false; }); }
 
-  function saveStatuses() {
+  function saveStatuses(changes, replaceUnreadable = false) {
+    // Retry unsaved user changes with priority over the latest stored snapshot.
+    pendingStatuses = Core.mergeStatuses(pendingStatuses, changes);
     try {
-      if (unreadableStorage) throw new Error('原始紀錄無法讀取');
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({ schema_version: 1, kind: Core.BACKUP_KIND, statuses }));
-      storageProblem = false; return true;
+      if (unreadableStorage && !replaceUnreadable) throw new Error('原始紀錄無法讀取');
+      let latest;
+      try { latest = Core.loadStoredStatuses(localStorage.getItem(STORAGE_KEY)); }
+      catch (error) {
+        unreadableStorage = true;
+        if (!replaceUnreadable) throw error;
+        latest = Object.create(null);
+      }
+      const merged = Core.mergeStatuses(latest, pendingStatuses);
+      const serialized = JSON.stringify({ schema_version: 1, kind: Core.BACKUP_KIND, statuses: merged });
+      localStorage.setItem(STORAGE_KEY, serialized);
+      if (localStorage.getItem(STORAGE_KEY) !== serialized) throw new Error('紀錄寫入後未能讀回');
+      statuses = merged; pendingStatuses = Object.create(null);
+      storageProblem = false; unreadableStorage = false; return true;
     } catch (_) {
       storageProblem = true;
       notice(unreadableStorage ? '原有紀錄無法讀取，因此不覆寫；請先備份目前紀錄，再還原有效檔案。'
@@ -71,6 +85,30 @@
       notice('無法讀取正式拜訪紀錄；原始儲存內容保留，請還原有效備份。舊示範紀錄不會套用到真實企業。');
     }
   }
+  function refreshStoredStatuses() {
+    if (!catalog || !worker || storageProblem) return;
+    try {
+      const latest = Core.loadStoredStatuses(localStorage.getItem(STORAGE_KEY));
+      const keys = Object.keys(statuses);
+      if (keys.length === Object.keys(latest).length && keys.every(key => latest[key] === statuses[key])) return;
+      if (keys.some(key => !Object.hasOwn(latest, key))) {
+        storageProblem = true; unreadableStorage = true;
+        notice('瀏覽器中的部分拜訪紀錄已被清除；目前頁面仍保留紀錄，請下載備份並還原後繼續保存。', backupRecords, '下載備份');
+        return;
+      }
+      statuses = latest; runQuery();
+    } catch (_) {
+      storageProblem = true; unreadableStorage = true;
+      notice('無法重新讀取拜訪紀錄；目前頁面紀錄保留，請下載備份。', backupRecords, '下載備份');
+    }
+  }
+  window.addEventListener('pageshow', refreshStoredStatuses);
+  window.addEventListener('storage', event => {
+    if (event.key === STORAGE_KEY || event.key === null) refreshStoredStatuses();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') refreshStoredStatuses();
+  });
   function clearSearch() {
     clearTimeout(searchTimer); $('searchInput').value = ''; $('btnClearSearch').style.display = 'none';
     $('searchSuggestions').replaceChildren();
@@ -360,8 +398,8 @@
     if (!rows.some(row => Core.companyId(row[1]) === id) || !Core.STATUSES.includes(status)) return;
     try { statuses = Core.mergeStatuses(statuses, { [id]: status }); }
     catch (error) { notice(error.message); return; }
-    const saved = saveStatuses(); runQuery();
-    if (saved) notice('拜訪紀錄已存於此瀏覽器；正在重新套用完整篩選。');
+    const saved = saveStatuses({ [id]: status }); runQuery();
+    if (saved) notice('拜訪紀錄已存於此瀏覽器並讀回確認；請定期備份。');
   }
 
   function initMap() {
@@ -649,8 +687,9 @@
     try {
       if (file.size > Core.MAX_BACKUP_BYTES) throw new Error('備份超過 1 MB，未匯入。');
       const incoming = Core.validateBackup(JSON.parse(await file.text()));
-      statuses = Core.mergeStatuses(statuses, incoming); unreadableStorage = false;
-      const saved = saveStatuses(); runQuery();
+      statuses = Core.mergeStatuses(statuses, incoming);
+      const replaceUnreadable = unreadableStorage;
+      const saved = saveStatuses(replaceUnreadable ? statuses : incoming, replaceUnreadable); runQuery();
       if (saved) notice(`已合併 ${Object.keys(incoming).length.toLocaleString()} 筆正式紀錄，其他縣市紀錄保留。未收錄於本期官方資料的統編不會新增企業。`);
     } catch (error) { notice(error instanceof SyntaxError ? '備份不是有效 JSON；未匯入任何資料。' : error.message); }
   }
